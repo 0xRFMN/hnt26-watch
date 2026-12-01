@@ -1,44 +1,34 @@
 #!/usr/bin/env python3
 """
-Watches MDT's HNT26 blem listing for a Remington 700 LA CIP 3.850 restock.
-Sends a push notification through ntfy.sh when a matching variant becomes available.
-
-Setup:
-  1. Install the ntfy app on your phone and subscribe to the topic set in NTFY_TOPIC below.
-  2. Run once by hand:  python3 hnt26_watch.py
-  3. Schedule every 5 minutes with cron:
-       */5 * * * * /usr/bin/python3 /home/you/hnt26_watch.py >> /home/you/hnt26_watch.log 2>&1
-
-Standard library only. Python 3.8+.
+Watches Ridgeback Defense RHODIE 6 for a restock (any color).
+Reads the WooCommerce Store API and sends a push through ntfy.sh when a
+color variant flips to in stock. A failed fetch retries, then exits cleanly
+so the GitHub run never shows as failed for a temporary site hiccup.
 """
 
 import json
 import os
-import sys
 import time
 import urllib.request
 
-PRODUCT_JS = "https://mdttac.com/products/hnt26-chassis-system-factory-second.js"
-PRODUCT_URL = "https://mdttac.com/products/hnt26-chassis-system-factory-second"
-
-# Variants to watch. A variant matches if its title contains this text.
-MATCH_TEXT = "Remington 700 LA"
-
-# Pick a long random topic name so strangers can't guess it.
+STORE_API = "https://ridgebackdefense.com/wp-json/wc/store/v1/products"
+SLUG = "rhodie-6"
+PRODUCT_URL = "https://ridgebackdefense.com/product/rhodie-6/"
 NTFY_TOPIC = os.environ["NTFY_TOPIC"]
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+HEADERS = {"User-Agent": "Mozilla/5.0 (restock watcher)", "Accept": "application/json"}
 
-# Remembers which variants were already alerted, so you get one alert per restock.
-STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hnt26_state.json")
 
-
-def fetch_variants():
-    req = urllib.request.Request(
-        PRODUCT_JS,
-        headers={"User-Agent": "Mozilla/5.0 (restock watcher)"},
-    )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        data = json.load(resp)
-    return data["variants"]
+def get_json(url, tries=4):
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=25) as r:
+                return json.load(r)
+        except Exception as e:
+            print(f"fetch attempt {i + 1} failed: {e}")
+            time.sleep(5 * (i + 1))
+    return None
 
 
 def load_state():
@@ -49,54 +39,60 @@ def load_state():
         return {}
 
 
-def save_state(state):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f)
-
-
-def notify(title, message):
-    req = urllib.request.Request(
-        f"https://ntfy.sh/{NTFY_TOPIC}",
-        data=message.encode("utf-8"),
-        headers={
-            "Title": title,
-            "Priority": "urgent",
-            "Tags": "rotating_light",
-            "Click": PRODUCT_URL,
-        },
-        method="POST",
-    )
-    urllib.request.urlopen(req, timeout=20)
+def notify(title, message, click):
+    for i in range(3):
+        try:
+            req = urllib.request.Request(
+                f"https://ntfy.sh/{NTFY_TOPIC}",
+                data=message.encode("utf-8"),
+                headers={"Title": title, "Priority": "urgent",
+                         "Tags": "rotating_light", "Click": click},
+                method="POST",
+            )
+            urllib.request.urlopen(req, timeout=20)
+            return True
+        except Exception as e:
+            print(f"notify attempt {i + 1} failed: {e}")
+            time.sleep(5)
+    return False
 
 
 def main():
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        variants = fetch_variants()
-    except Exception as e:
-        print(f"{ts} fetch failed: {e}")
-        sys.exit(1)
-
+    products = get_json(f"{STORE_API}?slug={SLUG}")
+    if not products:
+        print(f"{ts} could not reach Ridgeback; will try next run")
+        return
+    p = products[0]
+    price = int(p["prices"]["price"]) / 100
     state = load_state()
-    in_stock = []
+    hits = []
 
-    for v in variants:
-        if MATCH_TEXT not in v["title"]:
-            continue
+    for v in p.get("variations", []):
         vid = str(v["id"])
-        available = bool(v["available"])
-        price = v["price"] / 100
-        print(f"{ts} {v['title']} | ${price:,.2f} | available={available}")
+        color = next((a["value"] for a in v["attributes"] if "Color" in a["name"]), vid)
+        d = get_json(f"{STORE_API}/{vid}")
+        if d is None:
+            print(f"{ts} {color}: fetch failed, keeping last state")
+            continue
+        in_stock = bool(d.get("is_in_stock"))
+        print(f"{ts} RHODIE 6 {color} | ${price:,.2f} | in_stock={in_stock}")
+        if in_stock and not state.get(vid):
+            hits.append(color.upper())
+        state[vid] = in_stock
 
-        if available and not state.get(vid):
-            in_stock.append(f"{v['title']}: ${price:,.2f}")
-        state[vid] = available
+    if hits:
+        sent = notify("RHODIE 6 IN STOCK",
+                      f"Colors: {', '.join(hits)} at ${price:,.0f}. Tap to buy.",
+                      PRODUCT_URL)
+        if not sent:
+            for v in p.get("variations", []):
+                if next((a["value"] for a in v["attributes"] if "Color" in a["name"]), "").upper() in hits:
+                    state[str(v["id"])] = False
+        print(f"{ts} alert sent={sent}: {hits}")
 
-    if in_stock:
-        notify("HNT26 Rem 700 LA blem IN STOCK", "\n".join(in_stock))
-        print(f"{ts} ALERT SENT: {in_stock}")
-
-    save_state(state)
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f)
 
 
 if __name__ == "__main__":
